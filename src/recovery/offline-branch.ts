@@ -17,6 +17,7 @@ import {
   type DiscordMessageMetadataCarrier,
 } from './discord-awareness-outbox.js';
 import { appendAll } from '../append-all.js';
+import { sayStoreLoss } from '../store-loss.js';
 
 export interface OfflineRecoveryBranchOptions {
   storePath: string;
@@ -155,6 +156,7 @@ export async function createOfflineRecoveryBranch(
   const store = JsStore.openOrCreate({ path: options.storePath });
   let contextManager: ContextManager | null = null;
   try {
+    sayStoreLoss(store);
     contextManager = await ContextManager.open({
       store,
       namespace: options.namespace ?? `agents/${options.agentName}`,

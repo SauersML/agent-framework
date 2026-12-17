@@ -1145,6 +1145,7 @@ import {
   type DiscordAwarenessSettlement,
 } from './recovery/discord-awareness-outbox.js';
 import { anchorBefore, resultsOfAnchoredCalls } from './recovery/offline-branch.js';
+import { sayStoreLoss } from './store-loss.js';
 import {
   OperatorActionError,
   OperatorLog,
@@ -5791,6 +5792,7 @@ export class AgentFramework {
     config: FrameworkConfig,
     building: { framework?: AgentFramework },
   ): Promise<AgentFramework> {
+    const lost = ownsStore ? sayStoreLoss(store) : null;
     // A store handle with chronicle's batched identity append (0.6.0 on):
     // context-manager writes a window of several rows with it alone, so on
     // a handle without it (chronicle 0.5.0 or earlier, or a host's handle
@@ -5915,6 +5917,7 @@ export class AgentFramework {
       normalizeDiscordAwarenessDeadline(config.discordAwarenessDeadlineMs),
       new OperatorLog(operatorLogPath),
     );
+    if (lost) framework.opsAlert('store-loss', 'framework', lost);
     framework.providerHoldHook = config.providerHold;
     // The presentation index (#291), before any agent exists: its
     // context-manager and store handle are checked at the start of create().
