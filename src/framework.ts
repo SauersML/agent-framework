@@ -5001,6 +5001,8 @@ export class AgentFramework {
    * outgoing close even after runEphemeralToCompletion deregisters them. The
    * disposal stops their typing itself. */
   private disposedEphemeralFrames: WeakSet<Agent> = new WeakSet();
+  /** The inference log's large bodies that are still being stored, by hash. */
+  private logBodiesUnderWay: Map<string, Promise<unknown>> = new Map();
   /** Per-agent count of consecutive exhausted inferences, reset when a turn
    *  completes (inference:completed), not when a call answers mid-turn.
    *  Drives hard-down escalation — see noteInferenceExhausted. */
@@ -7136,8 +7138,11 @@ export class AgentFramework {
     this.stopFinishedTeardown = teardownSucceeded;
 
     // Those later annotations write nothing, so they finish at once; let them
-    // record and edit their stubs before the store closes.
-    while (this.guardAnnotations.size > 0) await Promise.allSettled([...this.guardAnnotations]);
+    // record and edit their stubs before the store closes. The inference log's
+    // last bodies are stored by then too, also where the host closes the store.
+    while (this.guardAnnotations.size > 0 || this.logBodiesUnderWay.size > 0) {
+      await Promise.allSettled([...this.guardAnnotations, ...this.logBodiesUnderWay.values()]);
+    }
 
     // Streams may queue storage repairs while being cancelled above. Retry
     // after their teardown, while the store is still open, before final sync:
@@ -16707,27 +16712,9 @@ export class AgentFramework {
       if (resolveBlobs) {
         // Resolve blob references
         const resolved = { ...entry };
-
-        if (entry.request && typeof entry.request === 'object' && 'blobId' in entry.request) {
-          const blob = this.store.getBlob((entry.request as { blobId: string }).blobId);
-          if (blob) {
-            try {
-              resolved.request = JSON.parse(blob.toString());
-            } catch {
-              resolved.request = { error: 'Failed to parse blob', blobId: (entry.request as { blobId: string }).blobId };
-            }
-          }
-        }
-
-        if (entry.response && typeof entry.response === 'object' && 'blobId' in entry.response) {
-          const blob = this.store.getBlob((entry.response as { blobId: string }).blobId);
-          if (blob) {
-            try {
-              resolved.response = JSON.parse(blob.toString());
-            } catch {
-              resolved.response = { error: 'Failed to parse blob', blobId: (entry.response as { blobId: string }).blobId };
-            }
-          }
+        for (const side of ['request', 'response'] as const) {
+          const body = entry[side];
+          if (body && typeof body === 'object' && 'blobId' in body) resolved[side] = this.readLogBody((body as { blobId: string }).blobId);
         }
 
         return { sequence, entry: resolved };
@@ -16736,6 +16723,19 @@ export class AgentFramework {
       return { sequence, entry };
     }
     return null;
+  }
+
+  /** A large body of the inference log, or why it can't be shown. */
+  private readLogBody(blobId: string): unknown {
+    let error = 'The body is missing: it was never stored, or its file is gone';
+    try {
+      const blob = this.store.getBlob(blobId);
+      if (blob) return JSON.parse(blob.toString());
+      if (this.logBodiesUnderWay.has(blobId)) error = 'The body is still being stored';
+    } catch (thrown) {
+      error = `The body can't be read: ${thrownText(thrown)}`;
+    }
+    return { error, blobId };
   }
 
   /**
@@ -34966,22 +34966,12 @@ export class AgentFramework {
     // thrown from the failure path, masked the failure being logged.
     if (entry.request && typeof entry.request === 'object') {
       const requestJson = JSON.stringify(entry.request);
-      if (requestJson.length > BLOB_THRESHOLD) {
-        const blobId = this.store.storeBlob(Buffer.from(requestJson), 'application/json');
-        entryToStore.request = { blobId };
-      } else {
-        entryToStore.request = JSON.parse(requestJson);
-      }
+      entryToStore.request = requestJson.length > BLOB_THRESHOLD ? this.storeLogBody(requestJson) : JSON.parse(requestJson);
     }
 
     if (entry.response && typeof entry.response === 'object') {
       const responseJson = JSON.stringify(entry.response);
-      if (responseJson.length > BLOB_THRESHOLD) {
-        const blobId = this.store.storeBlob(Buffer.from(responseJson), 'application/json');
-        entryToStore.response = { blobId };
-      } else {
-        entryToStore.response = JSON.parse(responseJson);
-      }
+      entryToStore.response = responseJson.length > BLOB_THRESHOLD ? this.storeLogBody(responseJson) : JSON.parse(responseJson);
     }
 
     // Append one record per inference. A read-modify-write via setStateJson
@@ -34989,6 +34979,29 @@ export class AgentFramework {
     // history (O(n²) aggregate disk) and the append_log strategy registered
     // for this state never sees an append.
     this.store.appendToStateJson(INFERENCE_LOG_ID, entryToStore);
+  }
+
+  /** Stores a large body of the inference log and names it by its hash. A
+   *  request repeats most of the one before, so chronicle keeps it in pieces
+   *  that both share, on its own thread: the body can be read a moment after
+   *  the entry. One that can't be stored costs neither the entry nor the turn. */
+  private storeLogBody(json: string): { blobId: string } {
+    const bytes = Buffer.from(json);
+    const blobId = createHash('sha256').update(bytes).digest('hex');
+    this.logBodiesUnderWay.set(blobId, this.storeInPieces(bytes)
+      .catch((error: unknown) => console.error(`[inference-log] the body ${blobId} wasn't stored: ${thrownText(error)}`))
+      .finally(() => this.logBodiesUnderWay.delete(blobId)));
+    return { blobId };
+  }
+
+  /** chronicle 0.6 has no pieces, and keeps the bytes whole. */
+  private async storeInPieces(bytes: Buffer): Promise<unknown> {
+    const store = this.store as {
+      storeBlobAsync?(content: Buffer, contentType: string, options: { chunked: boolean }): Promise<string>;
+    };
+    return store.storeBlobAsync
+      ? store.storeBlobAsync(bytes, 'application/json', { chunked: true })
+      : this.store.storeBlob(bytes, 'application/json');
   }
 
   private logProcessEvent(event: ProcessEvent, responses: ModuleProcessResponse[]): void {
