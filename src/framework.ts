@@ -2779,6 +2779,12 @@ export interface HostModeStatus {
    * results, the tool-result guard's retry) and a held turn's retry, which a
    * quiesce lets through, are never counted. */
   gatedRequests: number;
+  /** How many of `gatedRequests` are failed turns that only wait, in a
+   * provider hold, to be sent again (`FrameworkConfig.exhaustedTurnRearmMs`).
+   * That can take hours. A wake needn't wait for it: it starts its turn at
+   * once, with the failed turn merged in, unless a stated wait or a host hold
+   * keeps both. A stop() drops the wait, and the turn isn't sent again. */
+  rearmWaits: number;
   /** code_execution scripts still running that no call is waiting on: left
    * running after a yield, outside any turn. Quiesce does NOT stop them —
    * they hold no turn token, so drain doesn't wait for them. Reported so the
@@ -10680,6 +10686,9 @@ export class AgentFramework {
   getHostModeStatus(): HostModeStatus {
     const parkedAdmissions = this.parkedAdmissionCount();
     const holders = this.turnHolders();
+    const gated = (requests: InferenceRequest[]): InferenceRequest[] =>
+      requests.flatMap((r) => mergedBatch(r) ?? [r]).filter((r) => !passesQuiesce(r));
+    const held = gated([...this.providerAccelerationCooldowns.values()].flatMap((c) => c.heldRequests));
     return {
       quiesced: this.quiesced,
       ...(this.quiesceReason ? { reason: this.quiesceReason } : {}),
@@ -10688,12 +10697,12 @@ export class AgentFramework {
       activeTurns: holders.size,
       activeTurnAgents: [...holders].sort(),
       parkedAdmissions,
-      gatedRequests: [
+      gatedRequests: held.length + gated([
         ...this.pendingRequests,
         ...[...this.passRequests].flatMap((pass) => [...pass.values()].flat()),
-        ...[...this.providerAccelerationCooldowns.values()].flatMap((c) => c.heldRequests),
-      ].flatMap((r) => mergedBatch(r) ?? [r]).filter((r) => !passesQuiesce(r)).length
+      ]).length
         + [...(this.budgetHolds?.values() ?? [])].reduce((n, h) => n + budgetHoldRequestCount(h), 0),
+      rearmWaits: held.filter(isRearmed).length,
       backgroundScripts: this.codeExecution?.scripts.leftRunning() ?? 0,
       // Deprecated (#291): no queue is kept. What a live surgery's hold
       // keeps in memory, to land at its release, and what waits in memory
