@@ -1105,6 +1105,66 @@ test('an agent ended through the registry takes its re-armed deadline cut with i
   assert.equal(cuts.has('second'), false);
 });
 
+const waiting = (r: Awaited<ReturnType<typeof resident>>) => {
+  const { gatedRequests, rearmWaits } = r.fw.getHostModeStatus();
+  return { gatedRequests, rearmWaits };
+};
+
+test('a failed turn that had merged several wakes counts once in gatedRequests and once in rearmWaits while it waits to be sent again', async (t) => {
+  const membrane = new ScriptedMembrane((n) => (n <= 3 ? serverError : undefined));
+  const r = await resident(t, membrane);
+  queue(r, { reason: 'zz-wake-a' });
+  queue(r, { reason: 'zz-wake-b' });
+  assert.deepEqual(waiting(r), { gatedRequests: 2, rearmWaits: 0 }, 'wakes on their way to a first start');
+  await waitFor(() => r.count('inference:exhausted') === 1, 'the merged turn to end exhausted');
+  assert.equal(membrane.sends.length, 3, 'premise: the wakes made one turn');
+  assert.deepEqual(waiting(r), { gatedRequests: 1, rearmWaits: 1 });
+  await waitFor(() => r.count('inference:completed') === 1, 'the re-arm to answer');
+  assert.deepEqual(waiting(r), { gatedRequests: 0, rearmWaits: 0 });
+});
+
+test("wakes that join a failed turn in a provider's stated wait, before or during a quiesce, count in gatedRequests and not in rearmWaits", async (t) => {
+  const membrane = new ScriptedMembrane((n) => (n <= 3 ? serverError : undefined));
+  const r = await resident(t, membrane);
+  r.say('zz-question');
+  await waitFor(() => r.count('inference:exhausted') === 1, 'the window to end exhausted');
+  (r.fw as unknown as { providerWaits: { set(a: string, m: string, ms: number, why: string): unknown } }).providerWaits.set('resident', 'zz-model', 60_000, 'zz recorded wait');
+  await waitFor(() => /zz recorded wait/.test(r.admission().providerAdmission.cooldownReason ?? ''), 'the stated wait to hold the re-arm');
+  assert.deepEqual(waiting(r), { gatedRequests: 1, rearmWaits: 1 }, 'the failed turn, held on');
+  r.say('zz-second');
+  await waitFor(() => r.admission().providerAdmission.heldRequests === 2, 'a wake to join it');
+  assert.deepEqual(waiting(r), { gatedRequests: 2, rearmWaits: 1 });
+  await stepping(r.fw.quiesce({ reason: 'zz-test' }), 'the quiesce');
+  r.say('zz-third');
+  await waitFor(() => r.admission().providerAdmission.heldRequests === 3, 'a wake to join it under the quiesce');
+  assert.deepEqual(waiting(r), { gatedRequests: 3, rearmWaits: 1 });
+  assert.equal(membrane.sends.length, 3, 'nothing was sent meanwhile');
+});
+
+test('a start merged from a failed turn and a wake, held before its first call, counts as both in gatedRequests and as the failed turn alone in rearmWaits', async (t) => {
+  const membrane = new ScriptedMembrane((n) => (n <= 3 ? serverError : undefined));
+  const r = await resident(t, membrane, {
+    exhaustedTurnRearmMs: [60_000],
+    agents: [{ name: 'resident', model: 'zz-model', systemPrompt: 'system', primaryWaitsForAuxiliary: true }],
+  });
+  const internal = r.fw as unknown as {
+    providerWaits: { set(a: string, m: string, ms: number, why: string): unknown };
+    providerGate(name: string): { auxiliaryInFlight: number; idleWaiters: Array<() => void> };
+  };
+  r.say('zz-question');
+  await waitFor(() => r.count('inference:exhausted') === 1, 'the window to end exhausted');
+  const gate = internal.providerGate('resident');
+  gate.auxiliaryInFlight = 1;
+  r.say('zz-second');
+  await waitFor(() => gate.idleWaiters.length === 1, 'the merged start to park behind an auxiliary call');
+  internal.providerWaits.set('resident', 'zz-model', 60_000, 'zz recorded wait');
+  gate.auxiliaryInFlight = 0;
+  for (const resolve of gate.idleWaiters.splice(0)) resolve();
+  await waitFor(() => r.admission().providerAdmission.heldRequests === 1, 'the merged start to be held');
+  assert.deepEqual(waiting(r), { gatedRequests: 2, rearmWaits: 1 });
+  assert.equal(membrane.sends.length, 3, 'it made no call');
+});
+
 test('stop() drops a turn waiting to be sent again', async (t) => {
   const membrane = new ScriptedMembrane(() => serverError);
   const r = await resident(t, membrane, { exhaustedTurnRearmMs: [60_000] });
